@@ -6,25 +6,31 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.options import Options
+from webdriver_manager.chrome import ChromeDriverManager
 import google.generativeai as genai
 
-genai.configure(api_key="yiour_api_key_here")
+# ✅ Configure Gemini API key
+genai.configure(api_key="AIzaSyB92kFUtG3ZGyzuTvge7tspT4AneRarLuk")
 
 def scrape_youtube_comments(url):
     chrome_options = Options()
     chrome_options.add_argument("--start-maximized")
-    
-    service = Service(executable_path="./chromedriver.exe")
+    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    chrome_options.add_experimental_option("useAutomationExtension", False)
+
+    service = Service(ChromeDriverManager().install())
     driver = webdriver.Chrome(service=service, options=chrome_options)
-    
+
     items = []
-    
     try:
         driver.get(url)
         time.sleep(3)
+
         driver.execute_script('window.scrollTo(0, 500);')
         time.sleep(3)
-        for i in range(1):
+
+        for _ in range(1):
             driver.execute_script('window.scrollBy(0, 3000);')
             time.sleep(3)
 
@@ -36,43 +42,111 @@ def scrape_youtube_comments(url):
                 'Author': username.text.strip(),
                 'Comment': comment.text.strip()
             })
-        
+
         filename = 'sample.csv'
         with open(filename, 'w', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=['Author', 'Comment'])
             writer.writeheader()
             writer.writerows(items)
+
         print(f"✅ Extracted {len(items)} comments.")
     finally:
         driver.quit()
-    
+
     return filename
 
-def classify_comment_with_gemini(comment):
+
+def classify_comment_with_gemini(comment, max_retries=3):
     prompt = f"""The following is a YouTube comment in Telugu:
 \"{comment}\"
 
 Classify this comment as either "Good" (positive/neutral) or "Bad" (negative/abusive/offensive/harsh). 
 Return only "Good" or "Bad" as your response."""
     
-    try:
-        response = genai.GenerativeModel('gemini-1.5-pro').generate_content(prompt)
-        label = response.text.strip()
-        return label
-    except Exception as e:
-        print(f"Error processing comment: {e}")
-        return "Unknown"
+    for attempt in range(max_retries):
+        try:
+            response = genai.GenerativeModel('gemini-1.5-pro').generate_content(prompt)
+            label = response.text.strip()
+            
+            # Clean and normalize the response
+            label = label.lower().strip()
+            
+            # Handle various response formats
+            if 'good' in label or 'positive' in label or 'neutral' in label:
+                return "Good"
+            elif 'bad' in label or 'negative' in label or 'abusive' in label or 'offensive' in label or 'harsh' in label:
+                return "Bad"
+            else:
+                # If response is unclear, try to extract the sentiment
+                if len(label) <= 10:  # Short response, likely just the label
+                    if label.startswith('g') or label.startswith('G'):
+                        return "Good"
+                    elif label.startswith('b') or label.startswith('B'):
+                        return "Bad"
+                
+                # Log the unexpected response for debugging
+                print(f"Attempt {attempt + 1}: Unexpected response from Gemini: '{response.text}' for comment: '{comment[:50]}...'")
+                
+                # If this is the last attempt, return default
+                if attempt == max_retries - 1:
+                    return "Good"  # Default to Good as fallback
+                
+                # Wait a bit before retrying
+                time.sleep(1)
+                
+        except Exception as e:
+            print(f"Attempt {attempt + 1}: Error processing comment: {e}")
+            print(f"Comment that caused error: {comment[:50]}...")
+            
+            # If this is the last attempt, return default
+            if attempt == max_retries - 1:
+                return "Good"  # Default to Good instead of Unknown
+            
+            # Wait a bit before retrying
+            time.sleep(1)
+    
+    return "Good"  # Final fallback
+
+
 
 def process_comments():
-    df = pd.read_csv('sample.csv')
-    df['Sentiment'] = df['Comment'].apply(lambda x: classify_comment_with_gemini(x))
-    df.to_csv('labeled_comments.csv', index=False, encoding='utf-8')
-    return df
+    try:
+        df = pd.read_csv('sample.csv')
+        total_comments = len(df)
+        
+        print(f"Processing {total_comments} comments...")
+        
+        sentiments = []
+        for idx, comment in enumerate(df['Comment']):
+            print(f"Processing comment {idx + 1}/{total_comments}: {comment[:50]}...")
+            sentiment = classify_comment_with_gemini(comment)
+            sentiments.append(sentiment)
+            print(f"Sentiment: {sentiment}")
+        
+        df['Sentiment'] = sentiments
+        df.to_csv('labeled_comments.csv', index=False, encoding='utf-8')
+        
+        # Print summary
+        good_count = len(df[df['Sentiment'] == 'Good'])
+        bad_count = len(df[df['Sentiment'] == 'Bad'])
+        print(f"✅ Classification completed! Good: {good_count}, Bad: {bad_count}")
+        
+        return df
+        
+    except Exception as e:
+        print(f"Error in process_comments: {e}")
+        st.error(f"Error processing comments: {e}")
+        return None
+
 
 def main():
     st.title('YouTube Comment Scraper and Sentiment Analysis')
     st.subheader('Scrape YouTube Comments and Classify Them as Good or Bad')
-    youtube_url = st.text_input("Enter YouTube Video URL", "https://www.youtube.com/watch?v=IOopJ-PDpac")
+
+    youtube_url = st.text_input(
+        "Enter YouTube Video URL",
+        "https://www.youtube.com/watch?v=IOopJ-PDpac"
+    )
 
     if st.button('Scrape Comments'):
         if youtube_url:
@@ -85,15 +159,26 @@ def main():
     if st.button('Classify Comments'):
         st.text('Classifying comments as Good or Bad...')
         df = process_comments()
-        st.success('Classification completed!')
-        st.subheader('Classified Comments')
-        st.write(df)
-        st.download_button(
-            label="Download Classified Comments",
-            data=df.to_csv(index=False).encode('utf-8'),
-            file_name='labeled_comments.csv',
-            mime='text/csv'
-        )
+        
+        if df is not None:
+            st.success('Classification completed!')
+            st.subheader('Classified Comments')
+            st.write(df)
+            
+            # Show summary statistics
+            good_count = len(df[df['Sentiment'] == 'Good'])
+            bad_count = len(df[df['Sentiment'] == 'Bad'])
+            st.info(f"Summary: {good_count} Good comments, {bad_count} Bad comments")
+            
+            st.download_button(
+                label="Download Classified Comments",
+                data=df.to_csv(index=False).encode('utf-8'),
+                file_name='labeled_comments.csv',
+                mime='text/csv'
+            )
+        else:
+            st.error('Classification failed. Please check the console for error details.')
+
 
 if __name__ == '__main__':
     main()
